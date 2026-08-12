@@ -17,7 +17,7 @@ import {
   ImportMapping,
 } from './types';
 import { matchReference, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesKnownFamily, dumpNameMatcherProfile, clearNameMatcherMemos } from './name-matcher';
-import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, clearImportResolverMemos } from './import-resolver';
+import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isJsonnetImportPathRef, clearImportResolverMemos } from './import-resolver';
 import { ResolverPool, minRefsForPool } from './resolver-pool';
 import { detectFrameworks } from './frameworks';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
@@ -989,7 +989,9 @@ export class ReferenceResolver {
     // qualified-name fallback would only ever add wrong cross-module edges.
     // Nix static path imports are file references for the same reason —
     // falling through would let "./x.nix" name-match an unrelated node.
-    if (isPhpIncludePathRef(ref) || isCobolCopybookRef(ref) || isNixPathImportRef(ref) || ref.language === 'terraform') {
+    // Jsonnet imports name files for the same reason as the Nix case above —
+    // `import 'k.libsonnet'` would otherwise name-match any same-basename file.
+    if (isPhpIncludePathRef(ref) || isCobolCopybookRef(ref) || isNixPathImportRef(ref) || isJsonnetImportPathRef(ref) || ref.language === 'terraform') {
       return candidates.length > 0
         ? candidates.reduce((best, curr) =>
             curr.confidence > best.confidence ? curr : best
@@ -1007,17 +1009,27 @@ export class ReferenceResolver {
     // module `inherit (lib) mkOption`s the same nixpkgs helpers, so the
     // matcher would link each `mkOption` call to whichever file's inherit
     // binding it happened to pick. Same-file matches only.
+    //
+    // Jsonnet is the same shape: a name binds lexically (`local`) or arrives
+    // through an explicit `import` alias, so a bare cross-file name match is
+    // wrong by construction — every k8s library defines its own `new`.
     if (nameResult) {
       const target = this.queries.getNodeById(nameResult.targetNodeId);
-      if (ref.language === 'nix') {
+      const lexicalOnly = ref.language === 'nix' || ref.language === 'jsonnet';
+      if (lexicalOnly) {
         if (!target || target.filePath !== ref.filePath) {
           nameResult = null;
+        } else if (ref.language === 'jsonnet' && this.matchesAnyImport(ref)) {
+          // An alias-headed ref (`g.dashboard.new`) resolves through its import
+          // path or not at all — never by name-matching the trailing segment.
+          nameResult = null;
         }
-      } else if (target && target.language === 'nix') {
+      } else if (target && (target.language === 'nix' || target.language === 'jsonnet')) {
         // The reverse direction is just as impossible: no other language can
-        // symbolically call into a .nix binding (interop is eval/CLI, never a
-        // linkable symbol) — without this, a Python script's `split()` lands
-        // on some module's `split = ...` binding as a low-confidence match.
+        // symbolically call into a .nix/.libsonnet binding (interop is
+        // eval/CLI, never a linkable symbol) — without this, a Python script's
+        // `split()` lands on some module's `split = ...` binding as a
+        // low-confidence match.
         nameResult = null;
       }
     }
@@ -1989,6 +2001,14 @@ export class ReferenceResolver {
     // per UI file; without this they can resolve to a stray same-named
     // symbol (e.g. a checked-in hvigor wrapper's `$r`).
     if (ref.language === 'arkts' && (name === '$r' || name === '$rawfile')) {
+      return true;
+    }
+
+    // Jsonnet's standard library is implicit — `std.map`, `std.join`,
+    // `std.isArray` appear in nearly every file and are provided by the
+    // interpreter. Without this they would burn the pre-filter and, worse,
+    // name-match a same-file member that happens to be called `map` or `join`.
+    if (ref.language === 'jsonnet' && (name === 'std' || name.startsWith('std.'))) {
       return true;
     }
 

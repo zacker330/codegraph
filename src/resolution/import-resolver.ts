@@ -46,7 +46,20 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   ruby: ['.rb'],
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
+  // Jsonnet specifiers usually carry their extension (`import 'x.libsonnet'`),
+  // but a bare one is legal and resolves through the same probe order.
+  jsonnet: ['.libsonnet', '.jsonnet'],
 };
+
+/**
+ * Every Jsonnet `import`/`importstr` names a FILE, never a symbol — so these
+ * refs resolve through path resolution only. Falling through to the symbol
+ * name-matcher would let `import 'k.libsonnet'` latch onto an unrelated
+ * same-basename file elsewhere in the tree.
+ */
+export function isJsonnetImportPathRef(ref: UnresolvedRef): boolean {
+  return ref.language === 'jsonnet' && ref.referenceKind === 'imports';
+}
 
 export function isNixPathImportRef(ref: UnresolvedRef): boolean {
   return (
@@ -108,6 +121,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   fileExportIndexes.delete(context);
   luaFileBasenameIndexes.delete(context);
   cobolCopybookIndexes.delete(context);
+  jsonnetJpathRoots.delete(context);
 }
 
 export function resolveImportPath(
@@ -141,6 +155,13 @@ function resolveImportPathUncached(
   // misclassified as an external package.
   if (language === 'cobol') {
     return resolveCobolCopybook(importPath, fromFile, context);
+  }
+
+  // Jsonnet specifiers are file paths resolved against the importing file's own
+  // directory and then the jpath roots. Must run before isExternalImport, which
+  // would otherwise classify a bare `'apps_alerts.libsonnet'` as an npm package.
+  if (language === 'jsonnet') {
+    return resolveJsonnetImport(importPath, fromFile, context);
   }
 
   // Skip external/npm packages — but pass the context so the
@@ -193,6 +214,102 @@ const cobolCopybookIndexes = new WeakMap<ResolutionContext, Map<string, string[]
  * identical matches, identical stable sort, identical winner.
  */
 const luaFileBasenameIndexes = new WeakMap<ResolutionContext, Map<string, string[]>>();
+
+/**
+ * Per-context memo of a directory's Jsonnet library search roots ("jpath").
+ * Keyed by the importing file's directory, since every file in a directory
+ * shares the same ancestor chain. Recomputing this per ref would re-probe the
+ * marker files once per import on repos with tens of thousands of them.
+ */
+const jsonnetJpathRoots = new WeakMap<ResolutionContext, Map<string, string[]>>();
+
+/**
+ * Files that mark a Jsonnet library root. `jsonnetfile.json` is jsonnet-bundler
+ * (which vendors into `vendor/`); `tkrc.yaml` is Tanka's. The nearest marker
+ * wins, then the project root.
+ */
+const JSONNET_ROOT_MARKERS = ['jsonnetfile.json', 'jsonnetfile.lock.json', 'tkrc.yaml'];
+
+/** Directories a bare Jsonnet specifier is searched in, under each root. */
+const JSONNET_JPATH_DIRS = ['vendor', 'lib'];
+
+function jsonnetSearchRoots(fromFile: string, context: ResolutionContext): string[] {
+  let memo = jsonnetJpathRoots.get(context);
+  if (!memo) {
+    memo = new Map();
+    jsonnetJpathRoots.set(context, memo);
+  }
+  const slash = fromFile.lastIndexOf('/');
+  const dir = slash < 0 ? '' : fromFile.slice(0, slash);
+  const cached = memo.get(dir);
+  if (cached) return cached;
+
+  const roots: string[] = [];
+  const segments = dir ? dir.split('/') : [];
+  // Nearest marker directory first, walking up to the project root.
+  for (let i = segments.length; i >= 0; i--) {
+    const candidate = segments.slice(0, i).join('/');
+    const hasMarker = JSONNET_ROOT_MARKERS.some((marker) =>
+      context.fileExists(candidate ? `${candidate}/${marker}` : marker)
+    );
+    if (hasMarker && !roots.includes(candidate)) roots.push(candidate);
+  }
+  if (!roots.includes('')) roots.push('');
+
+  memo.set(dir, roots);
+  return roots;
+}
+
+/** Probe a candidate path bare, then with each Jsonnet extension. */
+function probeJsonnetFile(
+  absPath: string,
+  projectRoot: string,
+  context: ResolutionContext
+): string | null {
+  const rel = path.relative(projectRoot, absPath).replace(/\\/g, '/');
+  // `..` means the specifier escaped the project — not ours to resolve.
+  if (!rel || rel.startsWith('..')) return null;
+  for (const ext of ['', ...(EXTENSION_RESOLUTION.jsonnet ?? [])]) {
+    const candidate = rel + ext;
+    if (context.fileExists(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolve a Jsonnet `import`/`importstr` specifier to a project file.
+ *
+ * Jsonnet's own rule is "relative to the importing FILE's directory" — with or
+ * without a `./` prefix, which is why a bare `import 'apps_alerts.libsonnet'`
+ * inside `alerts/alerts.libsonnet` means `alerts/apps_alerts.libsonnet` and NOT
+ * a project-root lookup. After that come the jpath library roots, mirroring how
+ * jsonnet-bundler and Tanka lay projects out.
+ *
+ * Note `vendor/` is in DEFAULT_IGNORE_DIRS, so vendored libraries only resolve
+ * when the project opts them into the index (a `!vendor/` .gitignore negation).
+ * Until then `fileExists` misses and we return null — no edge, silently.
+ */
+function resolveJsonnetImport(
+  importPath: string,
+  fromFile: string,
+  context: ResolutionContext
+): string | null {
+  if (!importPath || importPath.startsWith('/')) return null;
+  const projectRoot = context.getProjectRoot();
+
+  const fromDir = path.dirname(path.join(projectRoot, fromFile));
+  const direct = probeJsonnetFile(path.resolve(fromDir, importPath), projectRoot, context);
+  if (direct) return direct;
+
+  for (const root of jsonnetSearchRoots(fromFile, context)) {
+    const rootAbs = path.join(projectRoot, root);
+    for (const jpath of JSONNET_JPATH_DIRS) {
+      const hit = probeJsonnetFile(path.resolve(rootAbs, jpath, importPath), projectRoot, context);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 
 function luaBasenameIndex(context: ResolutionContext): Map<string, string[]> {
   let index = luaFileBasenameIndexes.get(context);
@@ -787,9 +904,173 @@ export function extractImportMappings(
     mappings.push(...extractPHPImports(content));
   } else if (language === 'c' || language === 'cpp') {
     mappings.push(...extractCppImports(content));
+  } else if (language === 'jsonnet') {
+    mappings.push(...extractJsonnetImports(content));
   }
 
   return mappings;
+}
+
+/**
+ * `local g = import 'grafonnet/grafana.libsonnet';` — the alias binding that
+ * makes `g.dashboard.new()` reachable. Also matches the multi-bind form
+ * (`local a = import 'a', b = import 'b';`) and object-scoped `local`s, hence
+ * the leading separator class rather than an anchor.
+ */
+const JSONNET_IMPORT_RE =
+  /(?:^|[\s,;({[])([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(?\s*(?:import|importstr)\s+(?:'([^'\n]*)'|"([^"\n]*)")/g;
+
+function extractJsonnetImports(content: string): ImportMapping[] {
+  const mappings: ImportMapping[] = [];
+  JSONNET_IMPORT_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = JSONNET_IMPORT_RE.exec(content)) !== null) {
+    const localName = match[1];
+    const source = match[2] ?? match[3];
+    if (!localName || !source) continue;
+
+    // Jsonnet has three comment syntaxes (`//`, `#`, `/* */`) and the shared
+    // comment stripper has no Jsonnet mode, so guard the realistic case here:
+    // a commented-out import must not fabricate an alias binding.
+    const lineStart = content.lastIndexOf('\n', match.index) + 1;
+    const linePrefix = content.slice(lineStart, match.index);
+    if (linePrefix.includes('//') || linePrefix.includes('#')) continue;
+
+    mappings.push({
+      localName,
+      exportedName: localName,
+      source,
+      isDefault: false,
+      // The alias stands for the imported file's whole value, so member lookups
+      // go through it — the same shape as `import * as X`.
+      isNamespace: true,
+    });
+  }
+  return mappings;
+}
+
+/** How far a member lookup will chase re-export forwards before giving up. */
+const JSONNET_MAX_FORWARD_DEPTH = 10;
+
+/**
+ * Find the member `path` (e.g. `dashboard.new`) inside `file`, following the
+ * two forms of Jsonnet re-export the extractor records on `import` nodes:
+ *
+ *  - NAMED forward — `{ apps:: (import '_gen/apps/main.libsonnet') }` — the
+ *    node's `qualifiedName` is the member path it satisfies, its `name` is the
+ *    target file.
+ *  - WHOLE-FILE forward — an operand of the file's root `+` chain — its
+ *    `qualifiedName` equals its `name`, and it satisfies ANY member.
+ */
+function findJsonnetMember(
+  filePath: string,
+  segments: string[],
+  context: ResolutionContext,
+  visited: Set<string>,
+  depth: number
+): { node: Node; confidence: number } | null {
+  if (segments.length === 0 || depth > JSONNET_MAX_FORWARD_DEPTH) return null;
+  if (visited.has(filePath)) return null;
+  visited.add(filePath);
+
+  const nodes = context.getNodesInFile(filePath);
+  const wanted = segments.join('.');
+
+  // 1. The member is defined right here. Prefer a callable when several nodes
+  //    share the path (a namespace and its `+`-composed override, say).
+  const exact = nodes.filter((n) => n.isExported && n.qualifiedName === wanted && n.kind !== 'import');
+  if (exact.length > 0) {
+    const callable = exact.find((n) => n.kind === 'method' || n.kind === 'function');
+    return { node: callable ?? exact[0]!, confidence: 0.9 };
+  }
+
+  // 2. A named forward covering some prefix of the path.
+  for (let take = segments.length - 1; take >= 1; take--) {
+    const prefix = segments.slice(0, take).join('.');
+    const forward = nodes.find((n) => n.kind === 'import' && n.qualifiedName === prefix && n.name !== prefix);
+    if (!forward) continue;
+    const next = resolveImportPath(forward.name, filePath, 'jsonnet', context);
+    if (!next) continue;
+    const hit = findJsonnetMember(next, segments.slice(take), context, visited, depth + 1);
+    if (hit) return hit;
+  }
+
+  // 3. Whole-file forwards. Jsonnet's `+` is right-biased — the LAST operand
+  //    wins on conflict — so try them in reverse source order.
+  const forwards = nodes
+    .filter((n) => n.kind === 'import' && n.isExported && n.qualifiedName === n.name)
+    .sort((a, b) => b.startLine - a.startLine);
+  for (const forward of forwards) {
+    const next = resolveImportPath(forward.name, filePath, 'jsonnet', context);
+    if (!next) continue;
+    const hit = findJsonnetMember(next, segments, context, visited, depth + 1);
+    if (hit) return hit;
+  }
+
+  // 4. Longest existing prefix. A truthful edge to the enclosing namespace
+  //    beats inventing one to an unrelated same-named symbol elsewhere.
+  for (let take = segments.length - 1; take >= 1; take--) {
+    const prefix = segments.slice(0, take).join('.');
+    const partial = nodes.find((n) => n.isExported && n.qualifiedName === prefix && n.kind !== 'import');
+    if (partial) return { node: partial, confidence: 0.8 };
+  }
+
+  return null;
+}
+
+/**
+ * Resolve a Jsonnet reference through the file's import aliases.
+ * `local g = import 'g.libsonnet'; g.dashboard.new()` → the `dashboard.new`
+ * method inside `g.libsonnet`.
+ */
+function resolveJsonnetReference(
+  ref: UnresolvedRef,
+  imports: ImportMapping[],
+  context: ResolutionContext
+): ResolvedRef | null {
+  // A path import names a file — resolve it to that file's node, nothing else.
+  if (ref.referenceKind === 'imports') {
+    const resolvedPath = resolveImportPath(ref.referenceName, ref.filePath, ref.language, context);
+    if (!resolvedPath) return null;
+    const basename = resolvedPath.split('/').pop()!;
+    const fileNode = context
+      .getNodesByName(basename)
+      .find((n) => n.kind === 'file' && n.filePath === resolvedPath);
+    return fileNode
+      ? { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' }
+      : null;
+  }
+
+  // Longest alias wins, so `g` never shadows a longer `grafana` binding.
+  const alias = imports
+    .filter(
+      (imp) =>
+        ref.referenceName === imp.localName || ref.referenceName.startsWith(`${imp.localName}.`)
+    )
+    .sort((a, b) => b.localName.length - a.localName.length)[0];
+  if (!alias) return null;
+
+  const targetPath = resolveImportPath(alias.source, ref.filePath, ref.language, context);
+  if (!targetPath) return null;
+
+  const memberPath = ref.referenceName.slice(alias.localName.length).replace(/^\./, '');
+
+  // Bare alias (`g(…)` / a reference to `g` itself) → the imported file.
+  if (!memberPath) {
+    const basename = targetPath.split('/').pop()!;
+    const fileNode = context
+      .getNodesByName(basename)
+      .find((n) => n.kind === 'file' && n.filePath === targetPath);
+    return fileNode
+      ? { original: ref, targetNodeId: fileNode.id, confidence: 0.9, resolvedBy: 'import' }
+      : null;
+  }
+
+  const hit = findJsonnetMember(targetPath, memberPath.split('.'), context, new Set(), 0);
+  return hit
+    ? { original: ref, targetNodeId: hit.node.id, confidence: hit.confidence, resolvedBy: 'import' }
+    : null;
 }
 
 /**
@@ -1428,6 +1709,16 @@ export function resolveViaImport(
 
   // Use cached import mappings (avoids re-reading and re-parsing per ref)
   const imports = context.getImportMappings(ref.filePath, ref.language);
+
+  // Jsonnet resolves entirely through import aliases: a name either binds
+  // lexically (same file, handled by the name-matcher) or comes in through an
+  // `import`. Runs before the generic loop because that loop matches on the
+  // imported symbol's NAME, while a Jsonnet member lookup is a dotted path
+  // through the imported file's value — possibly across several re-export hops.
+  if (ref.language === 'jsonnet') {
+    return resolveJsonnetReference(ref, imports, context);
+  }
+
   if (imports.length === 0 && !context.readFile(ref.filePath)) {
     return null;
   }
