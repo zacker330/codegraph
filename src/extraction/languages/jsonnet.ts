@@ -212,6 +212,13 @@ function isCallableDecl(node: SyntaxNode, value: SyntaxNode | null): boolean {
  */
 function objectPrefix(obj: SyntaxNode, source: string): MemberPrefix | null {
   let current: SyntaxNode = obj;
+  // Set once the climb crosses a lambda: everything above is reached only by
+  // CALLING it, so the object is a callable's product no matter what encloses
+  // it — including a file whose whole value is `function(params) { … }`, a very
+  // common library shape whose body is a manifest, not an API surface.
+  let crossedCallable = false;
+  const result = (p: MemberPrefix | null): MemberPrefix | null =>
+    p && crossedCallable ? { ...p, methodsOnly: true } : p;
 
   for (let i = 0; i < MAX_CLIMB; i++) {
     const parent: SyntaxNode | null = current.parent;
@@ -239,13 +246,15 @@ function objectPrefix(obj: SyntaxNode, source: string): MemberPrefix | null {
     }
 
     // The file's returned value.
-    if (type === 'document') return { path: [], exported: true };
+    if (type === 'document') return result({ path: [], exported: true });
 
-    // `function(x) { … }` — the object is the lambda's body; climb to whatever
-    // binds the lambda, which the callable branches below then classify.
+    // `function(x) { … }` — the object is the lambda's body. Reaching it means
+    // calling the lambda, so mark the crossing and keep climbing to whatever
+    // binds it (which may be nothing at all, for a function-valued file).
     if (type === 'anonymous_function') {
       const body = parent.childForFieldName('body');
       if (body && body.equals(current)) {
+        crossedCallable = true;
         current = parent;
         continue;
       }
@@ -259,7 +268,7 @@ function objectPrefix(obj: SyntaxNode, source: string): MemberPrefix | null {
       if (isCallableDecl(parent, current)) {
         return own ? { ...own, methodsOnly: true } : null;
       }
-      return own;
+      return result(own);
     }
 
     if (type === 'bind') {
@@ -269,7 +278,7 @@ function objectPrefix(obj: SyntaxNode, source: string): MemberPrefix | null {
       if (!name) return null;
       return isCallableDecl(parent, current)
         ? { path: [name], exported: false, methodsOnly: true }
-        : { path: [name], exported: false };
+        : result({ path: [name], exported: false });
     }
 
     // array, args, conditional, objforloop, error, … — no static path.
@@ -293,7 +302,9 @@ function fieldPath(field: SyntaxNode, source: string): MemberPrefix | null {
 
   const outer = objectPrefix(obj, source);
   if (!outer || outer.path.length >= MAX_PATH_SEGMENTS) return null;
-  return { path: [...outer.path, name], exported: outer.exported };
+  // `methodsOnly` must survive the hop: a field nested inside a builder's
+  // returned object is still inside it.
+  return { path: [...outer.path, name], exported: outer.exported, methodsOnly: outer.methodsOnly };
 }
 
 /**

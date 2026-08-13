@@ -621,6 +621,25 @@ local build(n) = { getArn():: n };
     expect(node('newDeployment.spec')).toBeUndefined();
   });
 
+  it('should treat a function-valued FILE as a builder, not a namespace', () => {
+    // `function(params) { … }` as a whole file is a common library shape, and
+    // its body is the manifest the caller asked for — reachable only by CALLING
+    // the file. Without this, the lambda's body climbs straight to `document`,
+    // reads as the file's returned value, and the entire payload gets indexed
+    // (measured: it inflated grafana/jsonnet-libs from 13k to 34.7k nodes).
+    const code = `function(params) {
+  apiVersion: 'v1',
+  metadata: { name: params.name, labels: { app: 'x' } },
+  spec: { replicas: 3 },
+  helper():: 1,
+}
+`;
+    const { node, names } = extract(code);
+    expect(node('helper')?.kind).toBe('method');
+    expect(names('property')).toEqual([]);
+    expect(names('namespace')).toEqual([]);
+  });
+
   it('should skip object comprehensions and docsonnet metadata fields', () => {
     const comprehension = extract(`{ ['key' + i]: i for i in [1, 2, 3] }`);
     expect(comprehension.names('property')).toEqual([]);
