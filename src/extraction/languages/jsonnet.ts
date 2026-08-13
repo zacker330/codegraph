@@ -440,6 +440,16 @@ function calleeName(callee: SyntaxNode, source: string): string | null {
     return [...prefix.path, ...parts].join('.') || null;
   }
 
+  // A receiver we cannot type: an index expression (`resources.cluster[env].m()`)
+  // or another call's result (`buildEcs(…).m()`). Jsonnet has no type
+  // annotations and we do no return-value inference, so the receiver is a dead
+  // end — but the METHOD name is still real. Emit it behind a leading dot, the
+  // marker convention ArkTS uses for chained attributes, which routes the ref
+  // to the unique-method-name matcher instead of ordinary lexical resolution.
+  if (current.type === 'indexing' || current.type === 'functioncall') {
+    return parts.length > 0 ? `.${parts.join('.')}` : null;
+  }
+
   return null;
 }
 

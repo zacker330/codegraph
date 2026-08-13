@@ -5308,6 +5308,45 @@ in
       expect(callEdges().filter((e) => e.toName === 'map')).toEqual([]);
     });
 
+    it('resolves a method call on an untypable receiver by unique method name', async () => {
+      // The builder idiom: `resources.db[env].getConfig()`. The receiver is an
+      // index expression, so its type is unknowable — but if the project
+      // declares exactly ONE `getConfig`, there is nothing to guess between.
+      write('lib/db.libsonnet', `{\n  makeDb(env):: {\n    getConfig():: env,\n    getPort():: 5432,\n  },\n}\n`);
+      write('main.jsonnet', `local db = import 'lib/db.libsonnet';
+local env = 'prod';
+local pool = { prod: db.makeDb('prod') };
+{
+  a: pool[env].getConfig(),
+  b: db.makeDb('x').getPort(),
+}
+`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edges = callEdges();
+      const viaIndex = edges.find((e) => e.fromName === 'a' && e.toName === 'makeDb.getConfig');
+      const viaCall = edges.find((e) => e.fromName === 'b' && e.toName === 'makeDb.getPort');
+      expect(viaIndex?.toFile).toBe('lib/db.libsonnet');
+      expect(viaCall?.toFile).toBe('lib/db.libsonnet');
+    });
+
+    it('NEG: never guesses when several methods share the called name', async () => {
+      write('lib/two.libsonnet', `{\n  alpha(x):: { run():: x },\n  beta(x):: { run():: x },\n}\n`);
+      write('main.jsonnet', `local two = import 'lib/two.libsonnet';
+local env = 'prod';
+local pool = { prod: two.alpha('a') };
+{ a: pool[env].run() }
+`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      // Two candidates named `run` — a wrong edge is worse than none.
+      expect(callEdges().filter((e) => e.toName?.endsWith('.run'))).toEqual([]);
+    });
+
     it('resolves same-file $ and self member calls', async () => {
       write('main.jsonnet', `{\n  util:: { f(x):: x },\n  a: $.util.f(1),\n  b: self.util.f(2),\n}\n`);
 

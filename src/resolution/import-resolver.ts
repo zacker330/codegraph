@@ -61,6 +61,99 @@ export function isJsonnetImportPathRef(ref: UnresolvedRef): boolean {
   return ref.language === 'jsonnet' && ref.referenceKind === 'imports';
 }
 
+/**
+ * A Jsonnet method call whose RECEIVER could not be typed — `a[env].m()` or
+ * `buildEcs(…).m()`. The extractor marks these with a leading dot (the ArkTS
+ * chained-attribute convention) because the trailing method name is the only
+ * resolvable part.
+ */
+export function isJsonnetChainedMethodRef(ref: UnresolvedRef): boolean {
+  return (
+    ref.language === 'jsonnet' &&
+    ref.referenceKind === 'calls' &&
+    ref.referenceName.startsWith('.')
+  );
+}
+
+/**
+ * Per-context index of Jsonnet method nodes keyed by their LEAF name — the last
+ * dotted segment of `buildComponentOnEcsV2.addRuntimeEnvs`. Built lazily, and
+ * only on a project that actually has a chained-method ref to resolve, so a
+ * non-Jsonnet project never pays for it. Streams the `method` kind when the
+ * context supports it: on a generated Kubernetes library that kind holds tens
+ * of thousands of nodes, and materializing the whole array to build a map is
+ * exactly the memory blowup #610/#1212 fixed elsewhere.
+ */
+interface JsonnetMethodRef {
+  id: string;
+  name: string;
+  filePath: string;
+}
+const jsonnetMethodLeafIndexes = new WeakMap<ResolutionContext, Map<string, JsonnetMethodRef[]>>();
+
+function jsonnetMethodLeafIndex(context: ResolutionContext): Map<string, JsonnetMethodRef[]> {
+  let index = jsonnetMethodLeafIndexes.get(context);
+  if (index) return index;
+
+  index = new Map();
+  const iterate = context.iterateNodesByKind
+    ? context.iterateNodesByKind('method')
+    : context.getNodesByKind('method');
+  for (const node of iterate) {
+    if (node.language !== 'jsonnet') continue;
+    const leaf = node.name.slice(node.name.lastIndexOf('.') + 1);
+    if (!leaf) continue;
+    const bucket = index.get(leaf);
+    const entry = { id: node.id, name: node.name, filePath: node.filePath };
+    if (bucket) bucket.push(entry);
+    else index.set(leaf, [entry]);
+  }
+  jsonnetMethodLeafIndexes.set(context, index);
+  return index;
+}
+
+/** Does `name` end with `suffix` on a dotted-segment boundary? */
+function endsWithSegments(name: string, suffix: string): boolean {
+  return name === suffix || name.endsWith(`.${suffix}`);
+}
+
+/**
+ * Resolve `a[env].getExporter()` by method name alone.
+ *
+ * Jsonnet has no type annotations, so an index expression's or a call result's
+ * members are not statically knowable. What IS knowable: whether the project
+ * declares exactly ONE method with that name. When it does, there is nothing to
+ * guess between — the same reasoning `matchFunctionRef` uses for callbacks, and
+ * the same ordering (same file first, then unique-only across files). When two
+ * or more methods share the name, we emit nothing rather than pick: a wrong
+ * edge is worse than a missing one, and this is precisely the case the
+ * "no ambient cross-file namespace" rule exists to protect.
+ */
+export function resolveJsonnetChainedMethod(
+  ref: UnresolvedRef,
+  context: ResolutionContext
+): ResolvedRef | null {
+  const suffix = ref.referenceName.slice(1);
+  if (!suffix) return null;
+  const leaf = suffix.slice(suffix.lastIndexOf('.') + 1);
+
+  const candidates = (jsonnetMethodLeafIndex(context).get(leaf) ?? []).filter((n) =>
+    endsWithSegments(n.name, suffix)
+  );
+  if (candidates.length === 0) return null;
+
+  // Same file wins outright — a builder used where it is defined.
+  const sameFile = candidates.filter((n) => n.filePath === ref.filePath);
+  if (sameFile.length === 1) {
+    return { original: ref, targetNodeId: sameFile[0]!.id, confidence: 0.75, resolvedBy: 'fuzzy' };
+  }
+  if (sameFile.length > 1) return null;
+
+  // Cross-file only when the name is unambiguous project-wide.
+  if (candidates.length > 1) return null;
+  return { original: ref, targetNodeId: candidates[0]!.id, confidence: 0.65, resolvedBy: 'fuzzy' };
+}
+
 export function isNixPathImportRef(ref: UnresolvedRef): boolean {
   return (
     ref.language === 'nix' &&
@@ -122,6 +215,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   luaFileBasenameIndexes.delete(context);
   cobolCopybookIndexes.delete(context);
   jsonnetJpathRoots.delete(context);
+  jsonnetMethodLeafIndexes.delete(context);
 }
 
 export function resolveImportPath(

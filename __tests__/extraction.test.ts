@@ -509,6 +509,30 @@ local h(x) = x;
     expect(calls).not.toContain('self.util.f');
   });
 
+  it('should mark a method call on an untypable receiver with a leading dot', () => {
+    // `a[env].m()` and `builder(…).m()` have receivers Jsonnet gives us no way
+    // to type. The method name is still real, so it is emitted behind a dot —
+    // the marker that routes it to the unique-name matcher instead of ordinary
+    // lexical resolution.
+    const code = `local env = 'prod';
+local cluster = { prod: 1 };
+local build(n) = { getArn():: n };
+{
+  a: cluster[env].getExporter(),
+  b: build('x').getArn(),
+  c: cluster[env].deep.nested(),
+}
+`;
+    const calls = extract(code).refs('calls');
+    expect(calls).toContain('.getExporter');
+    expect(calls).toContain('.getArn');
+    // The whole trailing path is kept, so the matcher can be more precise than
+    // the leaf alone when several methods share a leaf name.
+    expect(calls).toContain('.deep.nested');
+    // The receiver's own call still resolves normally.
+    expect(calls).toContain('build');
+  });
+
   it('should not emit call refs for super, computed or inline-import callees', () => {
     const code = `{
   a: super.f(),

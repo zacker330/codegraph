@@ -17,7 +17,7 @@ import {
   ImportMapping,
 } from './types';
 import { matchReference, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesKnownFamily, dumpNameMatcherProfile, clearNameMatcherMemos } from './name-matcher';
-import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isJsonnetImportPathRef, clearImportResolverMemos } from './import-resolver';
+import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isJsonnetImportPathRef, isJsonnetChainedMethodRef, resolveJsonnetChainedMethod, clearImportResolverMemos } from './import-resolver';
 import { ResolverPool, minRefsForPool } from './resolver-pool';
 import { detectFrameworks } from './frameworks';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
@@ -893,6 +893,10 @@ export class ReferenceResolver {
     const tPre = this.profileStages ? process.hrtime.bigint() : 0n;
     const preFilterPass =
       isNixPathImportRef(ref) ||
+      // A Jsonnet chained-method ref (`.getExporter`) is indexed under its full
+      // member path (`main.getExporter`), so the bare-name existence check can
+      // never see it — it resolves by leaf-name suffix instead.
+      isJsonnetChainedMethodRef(ref) ||
       this.hasAnyPossibleMatch(existenceName) ||
       this.matchesAnyImport(ref) ||
       this.frameworks.some((f) => f.claimsReference?.(ref.referenceName));
@@ -928,6 +932,14 @@ export class ReferenceResolver {
         }
       }
       return this.gateLanguage(matchFunctionRef(ref, this.context), ref);
+    }
+
+    // Jsonnet `a[env].m()` / `builder(…).m()`: the receiver has no knowable
+    // type, so this resolves by unique method name or not at all. Returning
+    // here (rather than falling through) is deliberate — the strategies below
+    // match on the ref name, and `.getExporter` names nothing.
+    if (isJsonnetChainedMethodRef(ref)) {
+      return this.gateLanguage(resolveJsonnetChainedMethod(ref, this.context), ref);
     }
 
     // JVM FQN imports skip framework/name-matcher: `import com.example.Bar`
