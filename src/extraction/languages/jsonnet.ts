@@ -41,6 +41,20 @@ interface MemberPrefix {
   path: string[];
   /** Whether that path is reachable from OUTSIDE the file (vs. a local bind). */
   exported: boolean;
+  /**
+   * This object is a callable's RETURNED value, so only its callable members
+   * are API — everything else is the data the builder produces.
+   *
+   * The builder idiom (`local b = buildEcs(…); b.getExporter()`) puts real,
+   * documented methods there, and skipping them wholesale loses them entirely.
+   * But the same position is where a generated Kubernetes library puts its
+   * manifest payload, and indexing THAT is the node explosion this whole
+   * rooted-path scheme exists to prevent. Measured across the benchmark repos,
+   * "is it callable" separates the two cleanly: 149 methods in a real
+   * builder-heavy infra repo, and exactly ZERO in k8s-libsonnet (whose 36,652
+   * in-body members are all data) and kubernetes-mixin.
+   */
+  methodsOnly?: boolean;
 }
 
 /** Text of a string literal, or null when it isn't a simple single-line one. */
@@ -227,22 +241,39 @@ function objectPrefix(obj: SyntaxNode, source: string): MemberPrefix | null {
     // The file's returned value.
     if (type === 'document') return { path: [], exported: true };
 
+    // `function(x) { … }` — the object is the lambda's body; climb to whatever
+    // binds the lambda, which the callable branches below then classify.
+    if (type === 'anonymous_function') {
+      const body = parent.childForFieldName('body');
+      if (body && body.equals(current)) {
+        current = parent;
+        continue;
+      }
+      return null;
+    }
+
     if (type === 'field') {
-      // A callable's body is data, not a namespace.
-      if (isCallableDecl(parent, current)) return null;
-      return fieldPath(parent, source);
+      const own = fieldPath(parent, source);
+      // A callable's returned object is the builder's product: only its
+      // callable members are API (see MemberPrefix.methodsOnly).
+      if (isCallableDecl(parent, current)) {
+        return own ? { ...own, methodsOnly: true } : null;
+      }
+      return own;
     }
 
     if (type === 'bind') {
-      if (isCallableDecl(parent, current)) return null;
       const name = bindName(parent, source);
       // A local is addressed bare in its lexical scope and is never reachable
       // from another file.
-      return name ? { path: [name], exported: false } : null;
+      if (!name) return null;
+      return isCallableDecl(parent, current)
+        ? { path: [name], exported: false, methodsOnly: true }
+        : { path: [name], exported: false };
     }
 
-    // array, args, conditional, objforloop, error, anonymous_function, … —
-    // no static path. Silent beats wrong.
+    // array, args, conditional, objforloop, error, … — no static path.
+    // Silent beats wrong.
     return null;
   }
   return null;
@@ -475,6 +506,28 @@ function emitField(field: SyntaxNode, prefix: MemberPrefix, ctx: ExtractorContex
       ctx.popScope();
     } else if (value) {
       ctx.visitNode(value);
+    }
+    return;
+  }
+
+  // Inside a builder's returned object, everything that is not itself callable
+  // is the produced data. Emit no node for it, but keep walking: a method can
+  // sit deeper (`main():: { spec: { getArn():: … } }`), and calls in the data
+  // still belong to the enclosing symbol.
+  if (prefix.methodsOnly) {
+    if (value) {
+      const inner: SyntaxNode[] = [];
+      flattenComposition(value, source, inner);
+      const nestedObjects = inner.filter((o) => o.type === 'object');
+      if (nestedObjects.length > 0) {
+        const nested: MemberPrefix = { path, exported: prefix.exported, methodsOnly: true };
+        for (const operand of nestedObjects) emitObjectMembers(operand, nested, ctx);
+        for (const operand of inner) {
+          if (operand.type !== 'object') ctx.visitNode(operand);
+        }
+      } else {
+        ctx.visitNode(value);
+      }
     }
     return;
   }

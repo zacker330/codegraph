@@ -552,6 +552,51 @@ local h(x) = x;
     expect(helperRef?.fromNodeId).toBe(method?.id);
   });
 
+  it('should extract builder methods from a returned object but not its data', () => {
+    // The builder idiom — `local c = buildEcs(…); c.getExporter()` — puts real
+    // API in a function's returned object. A generated Kubernetes library puts
+    // its manifest payload in exactly the same position, and indexing THAT is
+    // the node explosion the rooted-path rule exists to prevent. Callability
+    // separates them.
+    const code = `{
+  main(env, name):: {
+    local it = self,
+    spec: { clusterName: name, nested: { deep: 1 } },
+    getClusterName():: it.spec.clusterName,
+    getExporter():: {
+      arn: it.spec.arn,
+      getArn():: it.spec.arn,
+    },
+  },
+  newDeployment(name, replicas):: {
+    apiVersion: 'apps/v1',
+    metadata: { name: name, labels: { app: name } },
+    spec: { replicas: replicas },
+  },
+}
+`;
+    const { node } = extract(code);
+
+    // Builder methods are API — including one nested inside another's result.
+    expect(node('main.getClusterName')?.kind).toBe('method');
+    expect(node('main.getExporter')?.kind).toBe('method');
+    expect(node('main.getExporter.getArn')?.kind).toBe('method');
+    expect(node('main.getClusterName')?.isExported).toBe(true);
+
+    // The data the builder produces is NOT.
+    expect(node('main.spec')).toBeUndefined();
+    expect(node('main.spec.nested')).toBeUndefined();
+    expect(node('main.getExporter.arn')).toBeUndefined();
+
+    // A k8s-style manifest payload stays entirely unindexed — this is the
+    // assertion that keeps generated libraries from exploding.
+    expect(node('newDeployment')?.kind).toBe('method');
+    expect(node('newDeployment.apiVersion')).toBeUndefined();
+    expect(node('newDeployment.metadata')).toBeUndefined();
+    expect(node('newDeployment.metadata.labels')).toBeUndefined();
+    expect(node('newDeployment.spec')).toBeUndefined();
+  });
+
   it('should skip object comprehensions and docsonnet metadata fields', () => {
     const comprehension = extract(`{ ['key' + i]: i for i in [1, 2, 3] }`);
     expect(comprehension.names('property')).toEqual([]);
